@@ -114,9 +114,9 @@ describe("tasks", () => {
   it("agenda query includes tasks due in the range (and overdue ones for today)", async () => {
     await step([task({ title: "Renovar CNH", due_date: "2026-11-10" })], "m6");
     const r = await step([{ type: "query", from: "2026-11-16", to: "2026-11-16" }]);
-    expect(r).toContain("📝 *Tarefas*\n• Renovar CNH — ⚠️ atrasada (ter 10/11)");
+    expect(r).toContain("📝 *Tarefas*\n1. Renovar CNH — ⚠️ atrasada (ter 10/11)");
     const later = await step([{ type: "query", from: "2026-11-23", to: "2026-11-23" }]);
-    expect(later).toContain("• Pagar boleto — seg 23/11 10:00");
+    expect(later).toContain("1. Pagar boleto — seg 23/11 10:00");
     expect(later).not.toContain("Renovar CNH");
   });
 
@@ -388,6 +388,10 @@ describe("task nags: every 30 min until done", () => {
 
   it("morning digest lists today's and overdue tasks", async () => {
     const d = await morningDigest(ctx, "2026-11-16");
-    expect(d).toContain("📝 *Tarefas pra hoje*\n• Renovar CNH — ⚠️ atrasada (ter 10/11)");
+    expect(d).toContain("📝 *Tarefas pra hoje*\n1. Renovar CNH — ⚠️ atrasada (ter 10/11)");
+    // Numbers in the digest are T refs, so "feito 1" right after resolves.
+    const st = await loadState(ctx.db, new Date());
+    expect(st.lastList).toBe("tasks");
+    expect(st.tasks?.[0]?.label).toContain("Renovar CNH");
   });
 });

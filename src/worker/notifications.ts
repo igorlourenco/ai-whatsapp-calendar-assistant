@@ -4,7 +4,7 @@ import { and, eq, gte } from "drizzle-orm";
 
 import type { Db } from "./db/client";
 
-import { digestLog, reminderLog, type DigestKind } from "./db/schema";
+import { digestLog, reminderLog, type DigestKind, type Task } from "./db/schema";
 import { daySummary, monthRange, monthSummary, toExpenseRef, weekSummary } from "./expenses";
 import { loadState, saveState } from "./llm/state";
 import { inNagPhase, markNagged, nextNagAt, openTasks, taskLine, taskSection, tasksDue, toTaskRef, type NagCfg } from "./tasks";
@@ -214,6 +214,16 @@ async function sendDigests(ctx: Ctx, cfg: CronConfig, send: Send, now: Date) {
   }
 }
 
+/** Digest task numbers = T1…, so "feito 2" right after resolves. */
+async function rememberTasks(ctx: Ctx, tasks: Task[], today: string) {
+  if (!tasks.length) return;
+  const now = new Date();
+  const state = await loadState(ctx.db, now);
+  state.tasks = tasks.slice(0, 10).map((t) => toTaskRef(t, today));
+  state.lastList = "tasks";
+  await saveState(ctx.db, state, now);
+}
+
 export async function morningDigest(ctx: Ctx, today: string): Promise<string> {
   const occ = await ctx.store.findOccurrences(localToUtc(today, ctx.tz), localToUtc(addDays(today, 1), ctx.tz));
   const head = `☀️ *Bom dia!* Hoje é ${humanDatePt(today)}.`;
@@ -235,6 +245,7 @@ export async function morningDigest(ctx: Ctx, today: string): Promise<string> {
         .join("\n")}`
     : "";
   const tasks = await tasksDue(ctx.db, today, today, true);
+  await rememberTasks(ctx, tasks, today);
   const todo = tasks.length ? `\n\n${taskSection(tasks, today, "📝 *Tarefas pra hoje*")}` : "";
   return `${head}\n${body}${todo}${peek}`;
 }
@@ -245,6 +256,7 @@ export async function eveningDigest(ctx: Ctx, tomorrow: string): Promise<string>
   );
   const today = addDays(tomorrow, -1);
   const tasks = await tasksDue(ctx.db, tomorrow, tomorrow);
+  await rememberTasks(ctx, tasks, today);
   const todo = tasks.length ? `\n\n${taskSection(tasks, today, "📝 *Tarefas pra amanhã*")}` : "";
   if (!occ.length) return `🌙 Amanhã (${humanDatePt(tomorrow)}) tá livre de compromissos.${todo}\n\nBoa noite! ✨`;
   return `🌙 *Prévia de amanhã*\n\n${formatAgenda(occ, tomorrow, tomorrow, ctx.tz)}${todo}`;

@@ -271,9 +271,9 @@ export function formatTaskList(list: Task[], today: string, head = "📝 *Tarefa
   return `${head} (${list.length})\n${body}\n\n_Responda “feito 1”, “adia o 2 pra sexta”…_`;
 }
 
-/** Compact section for digests and agenda queries (no numbering hint). */
+/** Compact numbered section for digests and agenda queries (numbers = T1… refs; no reply hint). */
 export function taskSection(list: Task[], today: string, head = "📝 *Tarefas*"): string {
-  return `${head}\n${list.map((t) => `• ${taskLine(t, today)}`).join("\n")}`;
+  return `${head}\n${list.map((t, i) => `${i + 1}. ${taskLine(t, today)}`).join("\n")}`;
 }
 
 export function toTaskRef(t: Task, today: string): TaskRef {
