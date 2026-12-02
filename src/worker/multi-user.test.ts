@@ -2,14 +2,14 @@ import ICAL from "ical.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { sqliteStore } from "./calendar/sqlite-store";
-import { profile } from "./db/schema";
+import { inboundMessages, profile } from "./db/schema";
 import { buildFeed } from "./icloud/ics";
 import { executeActions, type AppCtx } from "./llm/execute";
 import type { Action } from "./llm/extract";
 import type { State } from "./llm/state";
 import { memoryDb } from "./testing/sqlite";
 import { localDateTime, localToUtc } from "./time";
-import { addUser, findUser, findUserByToken, listUsers, loadProfile, removeUser, setupGuest, userSettings } from "./users";
+import { addUser, findUser, isQuiet, findUserByToken, listUsers, loadProfile, removeUser, setupGuest, userSettings } from "./users";
 import { canonPhone } from "./zapi";
 
 const TZ = "America/Araguaina";
@@ -36,6 +36,23 @@ describe("registry", () => {
     expect(await listUsers(db)).toHaveLength(1);
     expect(await removeUser(db, "556391047668")).toBe(true);
     expect(await findUser(db, "556391047668")).toBeNull();
+  });
+});
+
+describe("inactivity", () => {
+  it("users who haven't written in 7 days get no proactive messages; the owner always does", async () => {
+    const db = await memoryDb();
+    const now = new Date("2026-12-10T12:00:00Z");
+    const guest = { phone: "556392188596" } as Parameters<typeof isQuiet>[1];
+    expect(await isQuiet(db, null, now)).toBe(false);
+    expect(await isQuiet(db, guest, now)).toBe(true);
+    // An empty webhook row (sticker, reaction…) doesn't count.
+    await db.insert(inboundMessages).values({ messageId: "a", phone: "x", text: "", receivedAt: new Date("2026-12-09T00:00:00Z") });
+    expect(await isQuiet(db, guest, now)).toBe(true);
+    await db.insert(inboundMessages).values({ messageId: "b", phone: "x", text: "oi", receivedAt: new Date("2026-12-02T12:00:00Z") });
+    expect(await isQuiet(db, guest, now)).toBe(true);
+    await db.insert(inboundMessages).values({ messageId: "c", phone: "x", text: "", mediaUrl: "https://img", receivedAt: new Date("2026-12-04T00:00:00Z") });
+    expect(await isQuiet(db, guest, now)).toBe(false);
   });
 });
 

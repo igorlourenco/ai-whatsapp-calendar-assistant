@@ -16,7 +16,7 @@ import { handleMessage, type AppCtx } from "./llm/execute";
 import { fetchAudio, workersAiWhisper } from "./llm/transcribe";
 import { fetchImage, workersAiVision } from "./llm/vision";
 import { nextWakeUp, runDue, type CronConfig } from "./notifications";
-import { addUser, findUser, findUserByToken, listUsers, loadProfile, removeUser, setupGuest, userSettings } from "./users";
+import { addUser, findUser, isQuiet, findUserByToken, listUsers, loadProfile, removeUser, setupGuest, userSettings } from "./users";
 import { calendarHome } from "./icloud/caldav";
 import { seal } from "./secrets";
 import { localDate, localDateTime } from "./time";
@@ -164,7 +164,9 @@ export class Scheduler extends DurableObject<Env> {
     }
     try {
       // Claimed in reminder_log/digest_log first, released on send failure.
-      await runDue(ctx, this.cfg(p), (msg) => sendText(this.env, this.notifyPhone(p), msg));
+      if (!(await isQuiet(this.sqlDb, p))) {
+        await runDue(ctx, this.cfg(p), (msg) => sendText(this.env, this.notifyPhone(p), msg));
+      }
     } catch (err) {
       console.error("[notifications] failed", err);
       retryAt = Date.now() + DUE_RETRY_MS;

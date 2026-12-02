@@ -1,9 +1,9 @@
-import { asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, ne, or } from "drizzle-orm";
 
 import { GUEST_CATEGORIES } from "./calendar/sqlite-store";
 import { settings, type Settings } from "./config";
 import type { Db } from "./db/client";
-import { categories, profile, users, type Profile, type User } from "./db/schema";
+import { categories, inboundMessages, profile, users, type Profile, type User } from "./db/schema";
 import { canonPhone, digits } from "./zapi";
 
 /*
@@ -88,3 +88,30 @@ export function userSettings(env: Parameters<typeof settings>[0], p: Profile | n
 }
 
 export const isGuest = (p: Profile | null) => p?.storage === "local";
+
+/* ------------------------------ inactivity ------------------------------ */
+
+/** Users (not the owner) who haven't written for this long get no proactive messages. */
+export const QUIET_AFTER_DAYS = 7;
+
+/** When this user last really wrote (empty webhook rows don't count). */
+export async function lastHeardFrom(db: Db): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: inboundMessages.receivedAt })
+    .from(inboundMessages)
+    .where(or(ne(inboundMessages.text, ""), isNotNull(inboundMessages.mediaUrl)))
+    .orderBy(desc(inboundMessages.receivedAt))
+    .limit(1);
+  return row?.at ?? null;
+}
+
+/**
+ * No digests, reminders, nags or summaries for a user who hasn't written in
+ * QUIET_AFTER_DAYS: one-way messages get the bot's number reported as spam.
+ * The owner always gets them. Their next message turns everything back on.
+ */
+export async function isQuiet(db: Db, p: Profile | null, now = new Date()): Promise<boolean> {
+  if (!p?.phone) return false;
+  const last = await lastHeardFrom(db);
+  return !last || now.getTime() - last.getTime() > QUIET_AFTER_DAYS * 86_400_000;
+}
