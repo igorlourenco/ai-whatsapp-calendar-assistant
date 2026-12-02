@@ -118,7 +118,14 @@ app.put("/debug/icloud", async (c) => {
   }
 });
 
-app.delete("/debug/users/:phone", async (c) => c.json({ removed: await registry(c.env).registryRemove(c.req.param("phone")) }));
+/** Take access away: inbound is ignored and their object stops sending (data kept). */
+app.delete("/debug/users/:phone", async (c) => {
+  const phone = c.req.param("phone");
+  if (samePhone(phone, c.env.OWNER_PHONE)) return c.json({ error: "that's the owner" }, 400);
+  const removed = await registry(c.env).registryRemove(phone);
+  await scheduler(c.env, phone).deactivate();
+  return c.json({ removed });
+});
 
 app.get("/debug/state", async (c) => c.json(await scheduler(c.env, c.req.query("user")).debugSnapshot()));
 

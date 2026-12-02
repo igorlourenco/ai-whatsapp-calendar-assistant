@@ -135,6 +135,13 @@ export class Scheduler extends DurableObject<Env> {
   async alarm(): Promise<void> {
     this.kicked = false;
     const p = await this.profile();
+    // A user the owner removed gets nothing: no replies, reminders or digests.
+    // Their data stays; re-adding them (join) arms the alarm again.
+    if (p?.phone && !(await registry(this.env).registryFind(p.phone))) {
+      console.log("[alarm] not registered, going silent", canonPhone(p.phone));
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     const ctx = await this.appCtx(p);
     let retryAt: number | undefined;
 
@@ -171,6 +178,11 @@ export class Scheduler extends DurableObject<Env> {
   async join(m: { phone: string; name: string | null; feedUrl: string; tz?: string | null }): Promise<void> {
     await setupGuest(this.sqlDb, m.phone, m.name, m.feedUrl, m.tz);
     await this.reschedule();
+  }
+
+  /** Access removed: stop waking up (alarm() also refuses while unregistered). */
+  async deactivate(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
   }
 
   /** This user's events as an ICS feed (guests only; null for the owner). */

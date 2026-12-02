@@ -7,6 +7,7 @@
  *   pnpm db restore 2026-11-16T12:00:00Z --yes   # point-in-time (≤30 days); discards later changes
  *   pnpm db users                # who has access besides you
  *   pnpm db add-user 5563912345678 "Ana"   # give someone access (no public signup)
+ *   pnpm db remove-user 5563912345678      # take it away (they stop getting anything; data kept)
  *   DB_USER=5563912345678 pnpm db state   # any command on another user's object
  */
 import { readFileSync } from "node:fs";
@@ -25,6 +26,10 @@ else if (cmd === "users") res = await fetch(`${url}/debug/users`, { headers });
 else if (cmd === "add-user") {
   if (!arg) throw new Error('usage: pnpm db add-user <phone> ["Name"]');
   res = await fetch(`${url}/debug/users`, { method: "POST", headers, body: JSON.stringify({ phone: arg, name: process.argv[4] }) });
+}
+else if (cmd === "remove-user") {
+  if (!arg) throw new Error("usage: pnpm db remove-user <phone>");
+  res = await fetch(`${url}/debug/users/${encodeURIComponent(arg)}`, { method: "DELETE", headers });
 }
 else if (cmd === "export") res = await fetch(`${url}/debug/export${userQs}`, { headers });
 else if (cmd === "restore") {
