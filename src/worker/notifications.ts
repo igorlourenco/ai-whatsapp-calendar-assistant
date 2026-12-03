@@ -7,6 +7,7 @@ import type { Db } from "./db/client";
 import { digestLog, reminderLog, type DigestKind, type Task } from "./db/schema";
 import { daySummary, monthRange, monthSummary, toExpenseRef, weekSummary } from "./expenses";
 import { loadState, saveState } from "./llm/state";
+import { PERIODS, doneOn, routineDay, routinesOn } from "./routines";
 import { inNagPhase, markNagged, nextNagAt, openTasks, taskLine, taskSection, tasksDue, toTaskRef, type NagCfg } from "./tasks";
 import { addDays, hhmmToMinutes, humanDatePt, localDate, localToUtc, toLocalParts } from "./time";
 
@@ -48,6 +49,7 @@ export async function runDue(ctx: Ctx, cfg: CronConfig, send: Send, now = new Da
     sendReminders(ctx, send, now),
     sendDigests(ctx, cfg, send, now),
     sendTaskNags(ctx, nagCfg(cfg), send, now),
+    sendRoutinePings(ctx, send, now),
   ]);
   const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected").map((r) => r.reason);
   if (failed.length) throw new AggregateError(failed, "notifications failed");
@@ -85,6 +87,107 @@ async function sendTaskNags(ctx: Ctx, cfg: NagCfg, send: Send, now: Date) {
   await saveState(ctx.db, state, now);
 }
 
+/** A routine ping is still sent this long after its time (alarm late, retry). */
+const ROUTINE_GRACE_MS = 30 * 60_000;
+const ROUTINE_PERIODS = ["afternoon", "evening"] as const;
+const periodKind = (p: (typeof ROUTINE_PERIODS)[number]): DigestKind => (p === "afternoon" ? "routine_afternoon" : "routine_evening");
+
+/** Exact-time routine items due a ping on `today`: instant + key in reminder_log. Items added after their time don't count. */
+async function routineTimes(ctx: Ctx, today: string) {
+  const list = (await routinesOn(ctx.db, today)).filter((r) => r.time);
+  return list
+    .map((r) => ({ r, at: localToUtc(`${today}T${r.time}`, ctx.tz), key: `routine:${r.id}` }))
+    .filter((x) => x.r.createdAt < x.at);
+}
+
+/**
+ * Routine: an item with an exact time is pinged at that time (unless already
+ * done today); items of the afternoon/evening without a time are pinged
+ * together when that part of the day starts. Morning ones ride the morning
+ * digest. Claimed in reminder_log / digest_log first, released on failure.
+ */
+async function sendRoutinePings(ctx: Ctx, send: Send, now: Date) {
+  const today = localDate(now, ctx.tz);
+  const done = await doneOn(ctx.db, today);
+  const failures: unknown[] = [];
+
+  const due = (await routineTimes(ctx, today)).filter(
+    (x) => !done.has(x.r.id) && x.at <= now && now.getTime() - x.at.getTime() < ROUTINE_GRACE_MS,
+  );
+  const claimed: typeof due = [];
+  for (const x of due) {
+    const rows = await ctx.db.insert(reminderLog).values({ eventId: x.key, occurrenceStart: x.at }).onConflictDoNothing().returning();
+    if (rows.length) claimed.push(x);
+  }
+  if (claimed.length) {
+    const msg =
+      claimed.length === 1
+        ? `🔁 *Rotina* · ${claimed[0]!.r.time} ${claimed[0]!.r.title}\n_Quando fizer: *fiz ${claimed[0]!.r.title.toLowerCase()}*_`
+        : `🔁 *Rotina*\n${claimed.map((x) => `⬜ ${x.r.time} · ${x.r.title}`).join("\n")}\n_Quando fizer: *fiz …*_`;
+    try {
+      await send(msg);
+    } catch (err) {
+      failures.push(err);
+      for (const x of claimed) {
+        await ctx.db.delete(reminderLog).where(and(eq(reminderLog.eventId, x.key), eq(reminderLog.occurrenceStart, x.at)));
+      }
+    }
+  }
+
+  for (const p of ROUTINE_PERIODS) {
+    const at = localToUtc(`${today}T${PERIODS[p].start}`, ctx.tz);
+    if (now < at || now.getTime() - at.getTime() >= ROUTINE_GRACE_MS) continue;
+    const items = (await routinesOn(ctx.db, today)).filter((r) => !r.time && r.period === p && !done.has(r.id) && r.createdAt < at);
+    if (!items.length) continue;
+    const kind = periodKind(p);
+    const rows = await ctx.db.insert(digestLog).values({ kind, localDate: today }).onConflictDoNothing().returning();
+    if (!rows.length) continue;
+    try {
+      await send(routineDay(items, new Set(), `${PERIODS[p].emoji} *Rotina da ${PERIODS[p].label}*`) + "\n_Quando fizer: *fiz …*_");
+    } catch (err) {
+      failures.push(err);
+      await ctx.db.delete(digestLog).where(and(eq(digestLog.kind, kind), eq(digestLog.localDate, today)));
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, "routine ping failed");
+}
+
+/** Next routine ping after `now` (today or tomorrow); `now` if one is due and unsent. */
+async function nextRoutineWake(ctx: Ctx, now: Date): Promise<Date | null> {
+  const today = localDate(now, ctx.tz);
+  let next: Date | null = null;
+  const consider = (at: Date) => {
+    if (!next || at < next) next = at;
+  };
+  for (const day of [today, addDays(today, 1)]) {
+    const done = day === today ? await doneOn(ctx.db, day) : new Set<string>();
+    const times = (await routineTimes(ctx, day)).filter((x) => !done.has(x.r.id) && now.getTime() - x.at.getTime() < ROUTINE_GRACE_MS);
+    const sent = times.length
+      ? new Set(
+          (await ctx.db.select({ id: reminderLog.eventId, at: reminderLog.occurrenceStart }).from(reminderLog).where(gte(reminderLog.occurrenceStart, times[0]!.at))).map(
+            (r) => `${r.id}:${r.at.getTime()}`,
+          ),
+        )
+      : new Set<string>();
+    for (const x of times) if (!sent.has(`${x.key}:${x.at.getTime()}`)) consider(x.at);
+
+    const items = await routinesOn(ctx.db, day);
+    for (const p of ROUTINE_PERIODS) {
+      const at = localToUtc(`${day}T${PERIODS[p].start}`, ctx.tz);
+      if (now.getTime() - at.getTime() >= ROUTINE_GRACE_MS) continue;
+      if (!items.some((r) => !r.time && r.period === p && !done.has(r.id) && r.createdAt < at)) continue;
+      const [claimed] = await ctx.db
+        .select()
+        .from(digestLog)
+        .where(and(eq(digestLog.kind, periodKind(p)), eq(digestLog.localDate, day)))
+        .limit(1);
+      if (!claimed) consider(at);
+    }
+  }
+  if (!next) return null;
+  return (next as Date) <= now ? now : next;
+}
+
 /**
  * When the scheduler should wake next: the earliest of the next digest time
  * and the next reminder due time. Returns `now` if an unsent reminder is
@@ -106,6 +209,12 @@ export async function nextWakeUp(ctx: Ctx, cfg: CronConfig, now = new Date()): P
       .where(gte(reminderLog.occurrenceStart, since)),
   ]);
   const sentKeys = new Set(sent.map((r) => `${r.eventId}:${r.occurrenceStart.getTime()}`));
+
+  const routineAt = await nextRoutineWake(ctx, now);
+  if (routineAt) {
+    if (routineAt <= now) return now;
+    if (routineAt < next) next = routineAt;
+  }
 
   for (const t of await openTasks(ctx.db)) {
     const at = nextNagAt(t, nagCfg(cfg), ctx.tz, now);
@@ -247,7 +356,9 @@ export async function morningDigest(ctx: Ctx, today: string): Promise<string> {
   const tasks = await tasksDue(ctx.db, today, today, true);
   await rememberTasks(ctx, tasks, today);
   const todo = tasks.length ? `\n\n${taskSection(tasks, today, "📝 *Tarefas pra hoje*")}` : "";
-  return `${head}\n${body}${todo}${peek}`;
+  const daily = await routinesOn(ctx.db, today);
+  const routine = daily.length ? `\n\n${routineDay(daily, await doneOn(ctx.db, today))}` : "";
+  return `${head}\n${body}${todo}${routine}${peek}`;
 }
 
 export async function eveningDigest(ctx: Ctx, tomorrow: string): Promise<string> {
