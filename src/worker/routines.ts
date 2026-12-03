@@ -36,8 +36,9 @@ export function normDays(days: number[]): number[] {
   return out.length ? out : EVERY_DAY;
 }
 
-export function routineId(sourceMessageId: string | null | undefined, title: string): string {
-  return sourceMessageId ? `routine:${sourceMessageId}:${normText(title)}` : `routine:${crypto.randomUUID()}`;
+/** Same title can repeat at other times ("ler" morning, afternoon, evening), so the slot is part of the id. */
+export function routineId(sourceMessageId: string | null | undefined, title: string, slot: string | null = null): string {
+  return sourceMessageId ? `routine:${sourceMessageId}:${normText(title)}${slot ? `:${slot}` : ""}` : `routine:${crypto.randomUUID()}`;
 }
 
 export async function getRoutine(db: Db, id: string): Promise<Routine | null> {
@@ -134,10 +135,27 @@ export async function searchRoutines(db: Db, search: string): Promise<Routine[]>
   return exact.length ? exact : matchTitles(all, (r) => r.title, search, STOP);
 }
 
-/** Same title already in the routine → don't duplicate. */
-export async function findDuplicateRoutine(db: Db, title: string): Promise<Routine | null> {
+/** Same title at the same time / part of the day already in the routine → don't duplicate. */
+export async function findDuplicateRoutine(db: Db, title: string, time: string | null, period: RoutinePeriod | null): Promise<Routine | null> {
   const t = normText(title);
-  return (await listRoutines(db)).find((r) => normText(r.title) === t) ?? null;
+  return (await listRoutines(db)).find((r) => normText(r.title) === t && r.time === time && r.period === period) ?? null;
+}
+
+/** Narrow to the ones at this time / in this part of the day (an exact time counts in its part of the day). */
+export function inSlot(list: Routine[], time?: string | null, period?: RoutinePeriod | null): Routine[] {
+  if (time) {
+    const exact = list.filter((r) => r.time === time);
+    return exact.length ? exact : inSlot(list, null, periodOf(time));
+  }
+  if (period) return list.filter((r) => (r.time ? periodOf(r.time) : r.period) === period);
+  return list;
+}
+
+/** Minutes after midnight when this item's slot starts (any time = 0). */
+export function slotStart(r: Pick<Routine, "time" | "period">): number {
+  if (r.time) return hhmmToMinutes(r.time);
+  if (r.period) return hhmmToMinutes(PERIODS[r.period].start);
+  return 0;
 }
 
 /* ------------------------------ formatting ------------------------------ */

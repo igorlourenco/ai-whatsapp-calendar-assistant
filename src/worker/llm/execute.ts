@@ -73,7 +73,9 @@ import {
   findDuplicateRoutine,
   formatRoutines,
   getRoutine,
+  inSlot,
   listRoutines,
+  slotStart,
   markDone,
   routineDay,
   routineId,
@@ -639,14 +641,14 @@ async function run(ctx: AppCtx, action: Action, turn: Turn): Promise<string | nu
     }
     case "create_routine": {
       const input = { title: a.title, days: routineDays(a.days), time: a.time ?? null, period: a.time ? null : (a.period ?? null) };
-      const dup = await findDuplicateRoutine(ctx.db, a.title);
+      const dup = await findDuplicateRoutine(ctx.db, a.title, input.time, input.period);
       if (dup) return `ℹ️ *Já está na rotina:* ${routineLine(dup)}\n_Pra mudar: muda ${dup.title.toLowerCase()} pra …_`;
-      const r = await createRoutine(ctx.db, routineId(ctx.sourceMessageId, a.title), input);
+      const r = await createRoutine(ctx.db, routineId(ctx.sourceMessageId, a.title, input.time ?? input.period), input);
       if (r.title !== input.title || r.time !== input.time) throw new Error(`write verification failed: routine ${r.id}`);
       return `🔁 *Na rotina*\n${describeRoutine(r)}`;
     }
     case "update_routine": {
-      const r = await resolveRoutine(ctx, a.search);
+      const r = await resolveRoutine(ctx, a);
       if ("reply" in r) return r.reply;
       const c = stripNulls(a.changes);
       const patch: RoutinePatch = {};
@@ -663,14 +665,14 @@ async function run(ctx: AppCtx, action: Action, turn: Turn): Promise<string | nu
       return `✏️ *Rotina atualizada*\n${describeRoutine(row)}`;
     }
     case "delete_routine": {
-      const r = await resolveRoutine(ctx, a.search);
+      const r = await resolveRoutine(ctx, a);
       if ("reply" in r) return r.reply;
       if (!(await deleteRoutine(ctx.db, r.id))) throw new UserError("Esse item não está mais na rotina.");
       if (await getRoutine(ctx.db, r.id)) throw new Error(`write verification failed: routine ${r.id} still there`);
       return `🗑️ *Tirado da rotina:* ${r.title}`;
     }
     case "done_routine": {
-      const r = await resolveRoutine(ctx, a.search);
+      const r = await resolveRoutine(ctx, a, a.undo ? "undo" : "done");
       if ("reply" in r) return r.reply;
       const today = localDate(new Date(), ctx.tz);
       const day = a.date && a.date <= today ? a.date : today;
@@ -988,11 +990,38 @@ function describeRoutine(r: Routine): string {
   return `*${r.title}*\n🗓️ ${daysLabel(r.days)} · ${whenLabel(r)}\n${ping}\n_Quando fizer: “fiz ${r.title.toLowerCase()}”_`;
 }
 
-async function resolveRoutine(ctx: AppCtx, search: string): Promise<Routine | { reply: string }> {
-  const matches = await searchRoutines(ctx.db, search);
+/**
+ * The routine item meant. The same name can repeat at other times ("ler" de
+ * manhã/tarde/noite): at_time / at_period pick one; for "fiz ler" with no
+ * hint, today's pending one whose slot has started most recently (else the
+ * next pending one) is meant. Otherwise several matches → ask, nothing changed.
+ */
+async function resolveRoutine(
+  ctx: AppCtx,
+  a: { search: string; at_time?: string | null; at_period?: Routine["period"] },
+  mode?: "done" | "undo",
+): Promise<Routine | { reply: string }> {
+  const search = a.search;
+  const all = await searchRoutines(ctx.db, search);
+  if (!all.length) return { reply: `❓ Não achei “${search}” na sua rotina. Manda _minha rotina_ pra ver.` };
+  const slotted = inSlot(all, a.at_time, a.at_period);
+  const matches = slotted.length ? slotted : all;
   if (matches.length === 1) return matches[0]!;
-  if (!matches.length) return { reply: `❓ Não achei “${search}” na sua rotina. Manda _minha rotina_ pra ver.` };
-  return { reply: `❓ “${search}” bate com ${matches.length} itens da rotina: ${matches.map((r) => r.title).join(", ")}. Manda o nome inteiro.` };
+  const sameName = new Set(matches.map((r) => normText(r.title))).size === 1;
+  if (mode && sameName && !a.at_time && !a.at_period) {
+    const now = new Date();
+    const today = localDate(now, ctx.tz);
+    const [h, m] = localTime(now, ctx.tz).split(":").map(Number) as [number, number];
+    const mins = h * 60 + m;
+    const ids = new Set((await routinesOn(ctx.db, today)).map((r) => r.id));
+    const done = await doneOn(ctx.db, today);
+    const pool = matches.filter((r) => ids.has(r.id) && (mode === "done" ? !done.has(r.id) : done.has(r.id)));
+    const started = pool.filter((r) => slotStart(r) <= mins).sort((x, y) => slotStart(y) - slotStart(x));
+    const pick = mode === "done" ? (started[0] ?? pool[0]) : (started[0] ?? pool.at(-1));
+    if (pick) return pick;
+  }
+  const list = matches.map((r) => `${r.title} (${whenLabel(r)})`).join(", ");
+  return { reply: `❓ “${search}” está na rotina ${matches.length} vezes: ${list}. Qual? (ex: _${matches[0]!.title.toLowerCase()} da noite_, _a das 7h_)` };
 }
 
 /**
@@ -1219,6 +1248,19 @@ async function crossKind(ctx: AppCtx, a: Action): Promise<Action | null> {
   }
   if (!("search" in a) || !a.search || ("ref" in a && a.ref)) return null;
   const search = a.search;
+  // Routine action on something that isn't in the routine: an event or task of that name.
+  if ((a.type === "delete_routine" || a.type === "update_routine" || a.type === "done_routine") && !(await searchRoutines(ctx.db, search)).length) {
+    const isTask = (await searchTasks(ctx.db, search)).length > 0;
+    if (a.type === "done_routine") return isTask && !a.undo ? { type: "complete_task", ref: null, search } : null;
+    if (a.type === "delete_routine") {
+      if ((await searchEvents(ctx, search)).length) return { type: "delete", ref: null, search, on_date: null, only_that_day: null };
+      return isTask ? { type: "delete_task", ref: null, search } : null;
+    }
+    if (a.changes.time && (await searchEvents(ctx, search)).length) {
+      return { type: "update", ref: null, search, on_date: null, changes: { title: a.changes.title, start_time: a.changes.time } };
+    }
+    return null;
+  }
   switch (a.type) {
     case "complete_task": {
       if ((await searchTasks(ctx.db, search)).length) return null;

@@ -120,6 +120,9 @@ export const actionSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("update_routine"),
     search: z.string().min(1),
+    /** Which one, when the same name repeats ("a leitura da noite"). */
+    at_time: opt(hhmm),
+    at_period: opt(routinePeriod),
     changes: z.object({
       title: opt(z.string().min(1)),
       days: opt(z.union([z.enum(["daily", "weekdays", "weekends"]), z.array(z.number().int().min(0).max(6)).min(1)])),
@@ -127,9 +130,16 @@ export const actionSchema = z.discriminatedUnion("type", [
       period: opt(routinePeriod),
     }),
   }),
-  z.object({ type: z.literal("delete_routine"), search: z.string().min(1) }),
+  z.object({ type: z.literal("delete_routine"), search: z.string().min(1), at_time: opt(hhmm), at_period: opt(routinePeriod) }),
   /** Mark done on a day (default today); undo = un-mark ("não fiz a academia"). */
-  z.object({ type: z.literal("done_routine"), search: z.string().min(1), date: opt(ymd), undo: opt(z.boolean()) }),
+  z.object({
+    type: z.literal("done_routine"),
+    search: z.string().min(1),
+    at_time: opt(hhmm),
+    at_period: opt(routinePeriod),
+    date: opt(ymd),
+    undo: opt(z.boolean()),
+  }),
   /** date set → that day with ✅/⬜; null → the whole routine. */
   z.object({ type: z.literal("list_routine"), date: opt(ymd) }),
   z.object({ type: z.literal("add_shopping"), items: z.array(z.string().min(1)).min(1) }),
@@ -372,7 +382,9 @@ ROTINA (coisas fixas do dia a dia, que se repetem em dias da semana e fazem part
 - Vários itens numa mensagem → um create_routine para cada.
 29. Mudar item da rotina ("muda a academia pra 6h", "a leitura passa pra tarde", "academia só seg, qua e sex"): {"type":"update_routine","search":"academia","changes":{"title":null,"days":null,"time":null,"period":null}} com só o que muda.
 30. Tirar da rotina ("tira a corrida da rotina", "não faço mais academia"): {"type":"delete_routine","search":"corrida"}
+- update_routine/delete_routine/done_routine SÓ para itens que estão na "Rotina do usuário" no final. Nome que não está lá ("cancela a academia" com academia na agenda) é evento/tarefa: delete/update/complete_task.
 31. Fiz um item da rotina ("fiz a academia", "já meditei", "li hoje", "academia feita", "corri ontem"): {"type":"done_routine","search":"academia","date":null,"undo":false}. date só se for outro dia ("ontem"). "não fiz a academia"/"desmarca a academia" → undo true. Use os nomes da "Rotina do usuário" no final: se bate com um item da rotina, é done_routine (não complete_task).
+- O mesmo nome pode estar na rotina mais de uma vez em horários diferentes ("Ler" de manhã, de tarde e de noite). Em update/delete/done_routine, se a mensagem diz qual ("a leitura da noite", "li de manhã", "a das 7h"), preencha "at_period" ("morning"|"afternoon"|"evening") ou "at_time" ("HH:mm"); senão deixe null.
 32. Ver rotina ("minha rotina", "rotina") → {"type":"list_routine","date":null}. "rotina de hoje", "o que falta da rotina", "rotina de sábado" → date = o dia.
 
 GASTOS (financeiro, valores em reais):
