@@ -54,7 +54,7 @@ describe("routine", () => {
 
   it("never duplicates (retry or same title again)", async () => {
     await run([add({ title: "Academia", days: "weekdays", time: "07:00" })], "r1");
-    expect(await run([add({ title: "academia", time: "06:00" })], "r6")).toMatch(/^ℹ️ \*Já está na rotina:\* Academia — seg a sex · 07:00/);
+    expect(await run([add({ title: "academia", time: "07:00" })], "r6")).toMatch(/^ℹ️ \*Já está na rotina:\* Academia — seg a sex · 07:00/);
     expect(await listRoutines(ctx.db)).toHaveLength(5);
   });
 
@@ -156,5 +156,43 @@ describe("routine during the day", () => {
   it("a single-day query includes the routine", async () => {
     vi.setSystemTime(at("2026-11-21T09:00"));
     expect(await run([{ type: "query", from: "2026-11-21", to: "2026-11-21" }])).toContain("🔁 *Rotina de hoje*\n⬜ manhã · Meditar\n⬜ 09:50 · Alongar\n⬜ tarde · Faxina");
+  });
+});
+
+describe("same name at several times of the day", () => {
+  let c: AppCtx;
+  const go = async (actions: Action[], id?: string) => (await executeActions({ ...c, sourceMessageId: id }, actions)).reply;
+
+  beforeAll(async () => {
+    vi.setSystemTime(at("2026-11-23T05:00"));
+    c = { ...ctx, db: await memoryDb() };
+    // One message, three "Ler": distinct ids, no duplicate block.
+    await go([add({ title: "Ler", period: "morning" }), add({ title: "Ler", period: "afternoon" }), add({ title: "Ler", period: "evening" }), add({ title: "Almoçar", time: "12:00" })], "s1");
+  });
+
+  it("keeps all three; the same one again is a duplicate", async () => {
+    expect((await listRoutines(c.db)).map((r) => `${r.title} ${r.time ?? r.period}`)).toEqual(["Ler morning", "Ler afternoon", "Almoçar 12:00", "Ler evening"]);
+    expect(await go([add({ title: "ler", period: "evening" })], "s2")).toMatch(/^ℹ️ \*Já está na rotina:\* Ler — todo dia · à noite/);
+  });
+
+  it("'fiz ler' marks the one whose part of the day has started", async () => {
+    vi.setSystemTime(at("2026-11-23T14:00"));
+    expect(await go([{ type: "done_routine", search: "ler" }])).toBe(
+      "✅ *Feito hoje:* Ler\n🔁 Falta hoje: Ler (de manhã), Almoçar (12:00), Ler (à noite)",
+    );
+    // Afternoon one done → the morning one (still pending) is next.
+    await go([{ type: "done_routine", search: "ler" }]);
+    expect(await go([{ type: "list_routine", date: "2026-11-23" }])).toBe(
+      "🔁 *Rotina de hoje*\n✅ manhã · Ler\n✅ tarde · Ler\n⬜ 12:00 · Almoçar\n⬜ noite · Ler",
+    );
+  });
+
+  it("at_period picks one; with no hint, change/delete ask which", async () => {
+    expect(await go([{ type: "update_routine", search: "ler", at_period: "evening", changes: { time: "22:00" } }])).toContain("🗓️ todo dia · 22:00");
+    expect(await go([{ type: "delete_routine", search: "ler" }])).toBe(
+      "❓ “ler” está na rotina 3 vezes: Ler (de manhã), Ler (à tarde), Ler (22:00). Qual? (ex: _ler da noite_, _a das 7h_)",
+    );
+    expect(await go([{ type: "delete_routine", search: "ler", at_period: "morning" }])).toBe("🗑️ *Tirado da rotina:* Ler");
+    expect(await listRoutines(c.db)).toHaveLength(3);
   });
 });
