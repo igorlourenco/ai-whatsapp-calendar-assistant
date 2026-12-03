@@ -51,12 +51,12 @@ export const reminderLog = sqliteTable(
   (t) => [primaryKey({ columns: [t.eventId, t.occurrenceStart] })],
 );
 
-export type DigestKind = "morning" | "evening" | "expense_day" | "expense_week" | "expense_month";
+export type DigestKind = "morning" | "evening" | "expense_day" | "expense_week" | "expense_month" | "routine_afternoon" | "routine_evening";
 
 export const digestLog = sqliteTable(
   "digest_log",
   {
-    /** expense_*: the 22:30 spending summaries (day / Sunday week / last-day month). */
+    /** expense_*: the 22:30 spending summaries (day / Sunday week / last-day month); routine_*: the afternoon/evening routine ping. */
     kind: text("kind").$type<DigestKind>().notNull(),
     /** YYYY-MM-DD in the configured timezone. */
     localDate: text("local_date").notNull(),
@@ -198,6 +198,42 @@ export const tasks = sqliteTable(
 );
 
 export type Task = typeof tasks.$inferSelect;
+
+/** Part of the day for a routine item without an exact time. */
+export type RoutinePeriod = "morning" | "afternoon" | "evening";
+
+/**
+ * Daily routine ("academia seg a sex 7h", "ler à noite todo dia"): fixed
+ * parts of the day, not to-dos. Each repeats on its weekdays, at an exact
+ * time or in a part of the day, forever (until deleted). Being done is per
+ * day (routine_log), so nothing carries over: a missed day is just missed.
+ */
+export const routines = sqliteTable("routines", {
+  /** `<messageId>:<normalized title>` when created from a message (idempotent retries). */
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  /** Weekdays it happens on, 0=Sun … 6=Sat (sorted, never empty). */
+  days: text("days", { mode: "json" }).$type<number[]>().notNull(),
+  /** HH:mm local: pinged at this time. */
+  time: text("time"),
+  /** When there's no exact time: manhã/tarde/noite; null with no time = any time of day. */
+  period: text("period").$type<RoutinePeriod>(),
+  createdAt: ts("created_at").notNull().$defaultFn(now),
+});
+
+export type Routine = typeof routines.$inferSelect;
+
+/** A routine done on a given (local) day. */
+export const routineLog = sqliteTable(
+  "routine_log",
+  {
+    routineId: text("routine_id").notNull(),
+    /** YYYY-MM-DD in the configured timezone. */
+    localDate: text("local_date").notNull(),
+    doneAt: ts("done_at").notNull().$defaultFn(now),
+  },
+  (t) => [primaryKey({ columns: [t.routineId, t.localDate] })],
+);
 
 export type Category = typeof categories.$inferSelect;
 

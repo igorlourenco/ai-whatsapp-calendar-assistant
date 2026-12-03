@@ -10,6 +10,8 @@ import {
   inboundMessages,
   messageEvents,
   reminderLog,
+  routineLog,
+  routines,
   shoppingItems,
   tasks,
 } from "./db/schema";
@@ -31,6 +33,8 @@ const TABLES = {
   shopping_items: shoppingItems,
   expense_categories: expenseCategories,
   expenses,
+  routines,
+  routine_log: routineLog,
 } as const;
 
 /** Timestamp columns per table (JSON carries them as ISO strings). */
@@ -45,6 +49,8 @@ const DATE_COLS: Record<keyof typeof TABLES, string[]> = {
   shopping_items: ["createdAt", "boughtAt"],
   expense_categories: ["createdAt"],
   expenses: ["createdAt"],
+  routines: ["createdAt"],
+  routine_log: ["doneAt"],
 };
 
 export type ExportData = { exportedAt: string; tables: Partial<Record<keyof typeof TABLES, Record<string, unknown>[]>> };
