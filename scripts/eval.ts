@@ -10,7 +10,7 @@
  */
 
 import { memoryStore } from "../src/worker/calendar/memory-store";
-import { shoppingItems, tasks as tasksTable } from "../src/worker/db/schema";
+import { routineLog, routines as routinesTable, shoppingItems, tasks as tasksTable } from "../src/worker/db/schema";
 import { handleMessage, type AppCtx } from "../src/worker/llm/execute";
 import { memoryDb } from "../src/worker/testing/sqlite";
 import { addDays, localDate, localDateTime, weekdayOf } from "../src/worker/time";
@@ -43,6 +43,10 @@ type Expect =
   | { kind: "task_update"; titleLike: RegExp; due: string | null; time?: string }
   | { kind: "task_done"; titleLike: RegExp }
   | { kind: "task_list"; replyLike: RegExp }
+  /** Routine: the item matching titleLike afterwards (days sorted; time/period exact, null = none). */
+  | { kind: "routine"; titleLike: RegExp; days?: number[]; time?: string | null; period?: string | null; count?: number }
+  | { kind: "routine_done"; titleLike: RegExp }
+  | { kind: "routine_list"; replyLike: RegExp }
   /** Shopping list: open item names afterwards (lowercase, any order). */
   | { kind: "shop"; open: string[]; replyLike?: RegExp };
 
@@ -100,6 +104,15 @@ const CASES: { msg: string; expect: Expect }[] = [
   { msg: "tira o café da lista", expect: { kind: "shop", open: ["pão"] } },
   { msg: "comprar presente da Ana até sexta", expect: { kind: "task_create", titleLike: /presente/i, due: next(5) } },
   { msg: "comprei tudo", expect: { kind: "shop", open: [] } },
+  // routine: fixed parts of the day, not tasks/events
+  { msg: "academia de segunda a sexta às 7h, coloca na minha rotina", expect: { kind: "routine", titleLike: /academia/i, days: [1, 2, 3, 4, 5], time: "07:00", period: null, count: 1 } },
+  { msg: "todo dia de manhã eu medito, é rotina", expect: { kind: "routine", titleLike: /medit/i, days: [0, 1, 2, 3, 4, 5, 6], time: null, period: "morning", count: 2 } },
+  { msg: "rotina: ler à noite antes de dormir, todo dia", expect: { kind: "routine", titleLike: /ler|leitura/i, time: null, period: "evening", count: 3 } },
+  { msg: "fim de semana de manhã correr no parque, põe na rotina", expect: { kind: "routine", titleLike: /corr/i, days: [0, 6], period: "morning", count: 4 } },
+  { msg: "sábado à tarde faxina, rotina", expect: { kind: "routine", titleLike: /faxina/i, days: [6], period: "afternoon", count: 5 } },
+  { msg: "minha rotina", expect: { kind: "routine_list", replyLike: /academia[\s\S]*faxina/i } },
+  { msg: "fiz a academia", expect: { kind: "routine_done", titleLike: /academia/i } },
+  { msg: "muda a academia pra 6h", expect: { kind: "routine", titleLike: /academia/i, time: "06:00", count: 5 } },
   { msg: "dentista quarta 14h", expect: { kind: "create", start: `${next(3)}T14:00`, allDay: false } },
 ];
 
@@ -217,10 +230,47 @@ function check(
       if (confirmed) return "query reply looks like a write confirmation";
       if (!exp.replyLike.test(reply)) return `reply doesn't mention expected item`;
       return null;
+    default:
+      return null; // routine kinds: checkRoutine
   }
 }
 
 type Outcome = { round: number; i: number; msg: string; fail: string | null; reply: string; falseClaim: boolean };
+
+const routineSnap = async (ctx: AppCtx) => {
+  const rows = await ctx.db.select().from(routinesTable);
+  const done = await ctx.db.select().from(routineLog);
+  return { rows, done };
+};
+
+function checkRoutine(exp: Expect, rb: Awaited<ReturnType<typeof routineSnap>>, ra: Awaited<ReturnType<typeof routineSnap>>, reply: string): string | null {
+  switch (exp.kind) {
+    case "routine": {
+      if (exp.count !== undefined && ra.rows.length !== exp.count) return `routine has ${ra.rows.length} items ≠ ${exp.count}`;
+      const r = ra.rows.find((x) => exp.titleLike.test(x.title));
+      if (!r) return `no routine item like ${exp.titleLike}`;
+      if (exp.days && JSON.stringify([...r.days].sort()) !== JSON.stringify(exp.days)) return `days ${JSON.stringify(r.days)} ≠ ${JSON.stringify(exp.days)}`;
+      if (exp.time !== undefined && r.time !== exp.time) return `time ${r.time} ≠ ${exp.time}`;
+      if (exp.period !== undefined && r.period !== exp.period) return `period ${r.period} ≠ ${exp.period}`;
+      if (!/^(🔁|✏️)/.test(reply)) return "routine saved but reply lacks 🔁/✏️";
+      return null;
+    }
+    case "routine_done": {
+      const added = ra.done.filter((d) => !rb.done.some((x) => x.routineId === d.routineId && x.localDate === d.localDate));
+      const titles = added.map((d) => ra.rows.find((r) => r.id === d.routineId)?.title ?? "?");
+      if (added.length !== 1 || !exp.titleLike.test(titles[0]!)) return `expected 1 matching done, got ${titles}`;
+      if (!reply.startsWith("✅")) return "done but reply lacks ✅";
+      return null;
+    }
+    case "routine_list":
+      if (JSON.stringify(rb) !== JSON.stringify(ra)) return "list changed the routine";
+      if (!exp.replyLike.test(reply)) return "list doesn't show expected items";
+      return null;
+    default:
+      if (JSON.stringify(rb.rows) !== JSON.stringify(ra.rows)) return "non-routine message touched the routine";
+      return null;
+  }
+}
 
 async function round(r: number): Promise<Outcome[]> {
   const ctx = await freshCtx();
@@ -229,11 +279,15 @@ async function round(r: number): Promise<Outcome[]> {
     const before = await snapshot(ctx);
     const tb = await taskSnap(ctx);
     const sb = await shopSnap(ctx);
+    const rb = await routineSnap(ctx);
     let reply = "";
     let fail: string | null;
     try {
       reply = await handleMessage({ ...ctx, sourceMessageId: `eval-${r}-${i}` }, env, c.msg);
-      fail = check(c.expect, before, await snapshot(ctx), reply, tb, await taskSnap(ctx), await openShop(ctx));
+      const ra = await routineSnap(ctx);
+      fail = c.expect.kind.startsWith("routine")
+        ? checkRoutine(c.expect, rb, ra, reply)
+        : (checkRoutine(c.expect, rb, ra, reply) ?? check(c.expect, before, await snapshot(ctx), reply, tb, await taskSnap(ctx), await openShop(ctx)));
     } catch (err) {
       fail = `threw: ${err instanceof Error ? err.message : err}`;
     }
@@ -244,6 +298,7 @@ async function round(r: number): Promise<Outcome[]> {
       [...after.values()].some((e) => JSON.stringify(before.get(e.id)) !== JSON.stringify(e)) ||
       ta.size !== tb.size ||
       sb !== (await shopSnap(ctx)) ||
+      JSON.stringify(rb) !== JSON.stringify(await routineSnap(ctx)) ||
       [...ta.values()].some((t) => JSON.stringify(tb.get(t.id)) !== JSON.stringify(t));
     // The one unacceptable outcome: reply says it wrote, database says it didn't.
     const falseClaim = /^(✅|✏️|🗑️|📝 \*Tarefa anotada)/.test(reply) && !changed;
