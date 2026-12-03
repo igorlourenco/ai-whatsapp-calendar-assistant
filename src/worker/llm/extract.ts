@@ -24,6 +24,8 @@ const recurrence = z.object({
   count: opt(z.number().int().min(1)),
 });
 
+const routinePeriod = z.enum(["morning", "afternoon", "evening"]);
+
 export const actionSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("create"),
@@ -107,6 +109,29 @@ export const actionSchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("delete_task"), ref: opt(z.string()), search: opt(z.string()) }),
   z.object({ type: z.literal("list_tasks"), category: opt(z.string()) }),
+  z.object({
+    type: z.literal("create_routine"),
+    title: z.string().min(1),
+    /** "daily" | "weekdays" | "weekends" or explicit weekdays (0=Sun … 6=Sat). */
+    days: z.union([z.enum(["daily", "weekdays", "weekends"]), z.array(z.number().int().min(0).max(6)).min(1)]),
+    time: opt(hhmm),
+    period: opt(routinePeriod),
+  }),
+  z.object({
+    type: z.literal("update_routine"),
+    search: z.string().min(1),
+    changes: z.object({
+      title: opt(z.string().min(1)),
+      days: opt(z.union([z.enum(["daily", "weekdays", "weekends"]), z.array(z.number().int().min(0).max(6)).min(1)])),
+      time: opt(hhmm),
+      period: opt(routinePeriod),
+    }),
+  }),
+  z.object({ type: z.literal("delete_routine"), search: z.string().min(1) }),
+  /** Mark done on a day (default today); undo = un-mark ("não fiz a academia"). */
+  z.object({ type: z.literal("done_routine"), search: z.string().min(1), date: opt(ymd), undo: opt(z.boolean()) }),
+  /** date set → that day with ✅/⬜; null → the whole routine. */
+  z.object({ type: z.literal("list_routine"), date: opt(ymd) }),
   z.object({ type: z.literal("add_shopping"), items: z.array(z.string().min(1)).min(1) }),
   z.object({ type: z.literal("bought"), items: opt(z.array(z.string().min(1))), all: opt(z.boolean()) }),
   z.object({ type: z.literal("remove_shopping"), items: z.array(z.string().min(1)).min(1) }),
@@ -250,6 +275,7 @@ export function buildPrompt(
   categories: PromptCategory[],
   state: State = { draft: null, focus: [] },
   expenseCategories: PromptCategory[] = [],
+  routines: string[] = [],
 ) {
   const today = localDate(now, tz);
   const days = Array.from({ length: 28 }, (_, i) => {
@@ -274,7 +300,7 @@ export function buildPrompt(
   // Static rules first, everything that changes per call (time, dates,
   // categories, context) last: DeepSeek bills a repeated prompt PREFIX at the
   // cheaper cache-hit rate, so the fixed part must come before the variable one.
-  return `Você converte UMA mensagem de WhatsApp em ações de agenda, tarefas, lista de compras e gastos, em JSON. Não converse. Não explique. Responda só o JSON.
+  return `Você converte UMA mensagem de WhatsApp em ações de agenda, tarefas, rotina, lista de compras e gastos, em JSON. Não converse. Não explique. Responda só o JSON.
 
 Datas: use SEMPRE a tabela de datas no final para "hoje", "sexta", "sábado que vem", "semana que vem"; nunca calcule dia da semana de cabeça. Datas sem ano: a próxima ocorrência a partir de hoje.
 
@@ -336,6 +362,19 @@ LISTA DE COMPRAS (uma lista só, sem datas):
 15. Tirar sem comprar ("tira o leite da lista", "não precisa mais de ovos") → {"type":"remove_shopping","items":["leite"]}
 16. Ver ("lista", "lista de compras", "o que tenho que comprar?", "o que falta comprar") → {"type":"list_shopping"}. "lista de tarefas" continua list_tasks.
 
+ROTINA (coisas fixas do dia a dia, que se repetem em dias da semana e fazem parte do dia; não são tarefas nem compromissos):
+- É rotina quando o usuário fala "rotina", "minha rotina", "todo dia eu…", "todo dia de manhã…", "de segunda a sexta eu…", "nos fins de semana eu…", "hábito", "obrigatório do dia" (ex: "academia de seg a sex às 7h", "meditar todo dia de manhã", "ler à noite", "sábado de manhã faxina, é rotina", "põe na rotina: beber 2L de água").
+- "pagar aluguel todo dia 5" (dia do mês, obrigação pontual) continua tarefa; "aula de inglês toda terça 19h" com hora/lugar marcados continua compromisso, a não ser que diga rotina.
+28. Pôr na rotina: {"type":"create_routine","title":"Academia","days":"weekdays","time":"07:00"|null,"period":null}
+- days: "daily" (todo dia), "weekdays" (dias de semana, seg a sex), "weekends" (fim de semana, sáb e dom) ou lista de dias [0=dom … 6=sáb] ("segunda, quarta e sexta" = [1,3,5]; "sábado" = [6]; "domingo" = [0]). Sem dia dito = "daily".
+- time = hora exata se disser ("7h", "às 22h"). Sem hora exata: period = "morning" (manhã, cedo, ao acordar), "afternoon" (tarde, depois do almoço), "evening" (noite, antes de dormir). Sem hora e sem período → ambos null (qualquer hora do dia).
+- title curto, primeira letra maiúscula, sem dia/hora ("Meditar", "Ler", "Academia").
+- Vários itens numa mensagem → um create_routine para cada.
+29. Mudar item da rotina ("muda a academia pra 6h", "a leitura passa pra tarde", "academia só seg, qua e sex"): {"type":"update_routine","search":"academia","changes":{"title":null,"days":null,"time":null,"period":null}} com só o que muda.
+30. Tirar da rotina ("tira a corrida da rotina", "não faço mais academia"): {"type":"delete_routine","search":"corrida"}
+31. Fiz um item da rotina ("fiz a academia", "já meditei", "li hoje", "academia feita", "corri ontem"): {"type":"done_routine","search":"academia","date":null,"undo":false}. date só se for outro dia ("ontem"). "não fiz a academia"/"desmarca a academia" → undo true. Use os nomes da "Rotina do usuário" no final: se bate com um item da rotina, é done_routine (não complete_task).
+32. Ver rotina ("minha rotina", "rotina") → {"type":"list_routine","date":null}. "rotina de hoje", "o que falta da rotina", "rotina de sábado" → date = o dia.
+
 GASTOS (financeiro, valores em reais):
 21. Anotar gasto: qualquer mensagem que diz um VALOR gasto/pago e com o quê ("gastei 45 no ifood", "uber 23,50", "mercado 312", "paguei 120 de luz", "ontem 80 de gasolina", "jantar com a Ana 150", "45 conto no bar") → {"type":"add_expense","amount":45,"description":"iFood","category":"slug","date":"YYYY-MM-DD"|null,"shopping_items":null}
 - amount em reais, número: "23,50" = 23.5; "2 mil" = 2000; "1.200" = 1200; "45 conto"/"45 pila" = 45.
@@ -390,6 +429,9 @@ Este mês: ${monthFrom} a ${today} · mês passado: ${lastMonth[0]} a ${lastMont
 Categorias de gasto:
 ${expenseCats}
 
+Rotina do usuário:
+${routines.length ? routines.map((r) => `- ${r}`).join("\n") : "(vazia)"}
+
 Agora: ${today} ${localTime(now, tz)} (${tz}).
 ${contextBlock(state)}`;
 }
@@ -398,9 +440,9 @@ ${contextBlock(state)}`;
 export async function extractActions(
   env: DeepSeekEnv,
   text: string,
-  ctx: { now: Date; tz: string; categories: PromptCategory[]; state?: State; expenseCategories?: PromptCategory[] },
+  ctx: { now: Date; tz: string; categories: PromptCategory[]; state?: State; expenseCategories?: PromptCategory[]; routines?: string[] },
 ): Promise<Action[]> {
-  const prompt = buildPrompt(ctx.now, ctx.tz, ctx.categories, ctx.state, ctx.expenseCategories);
+  const prompt = buildPrompt(ctx.now, ctx.tz, ctx.categories, ctx.state, ctx.expenseCategories, ctx.routines);
   let lastError = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     let raw = await completeJson(env, prompt, text);

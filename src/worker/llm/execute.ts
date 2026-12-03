@@ -62,6 +62,30 @@ import {
 } from "../expenses";
 import type { Expense, ExpenseRef } from "../db/schema";
 import { nagMinutes, validTimezone } from "../config";
+import {
+  EVERY_DAY,
+  WEEKDAYS,
+  WEEKENDS,
+  createRoutine,
+  daysLabel,
+  deleteRoutine,
+  doneOn,
+  findDuplicateRoutine,
+  formatRoutines,
+  getRoutine,
+  listRoutines,
+  markDone,
+  routineDay,
+  routineId,
+  routineLine,
+  routinesOn,
+  searchRoutines,
+  unmarkDone,
+  updateRoutine,
+  whenLabel,
+  type RoutinePatch,
+} from "../routines";
+import type { Routine } from "../db/schema";
 import { loadProfile, updateProfile, type ProfilePatch } from "../users";
 import { addDays, diffDays, localDate, localDateTime, localTime, localToUtc, shortDatePt } from "../time";
 import { renderConfirmations } from "./confirm";
@@ -102,6 +126,7 @@ export const HELP_TEXT = `🤔 Não entendi. Exemplos:
 • _cancela a academia de segunda_
 • _me lembra de pagar o boleto sexta_
 • _tarefas_ · _feito o 2_
+• _academia de seg a sex às 7h, é rotina_ · _minha rotina_ · _fiz a academia_
 • _compra leite e ovos_ · _lista_ · _comprei o leite_
 • _gastei 45 no ifood_ · _quanto gastei esse mês?_ · _limite de 800 em alimentação_
 • _resumo às 8h_ · _link da agenda_`;
@@ -186,7 +211,8 @@ async function handleText(ctx: AppCtx, env: DeepSeekEnv, input: string): Promise
     if (!items.length) state.batch = null; // unusable batch: drop it, handle the message normally
   }
 
-  const extracted = await extractActions(env, text, { now: new Date(), tz: ctx.tz, categories, state, expenseCategories });
+  const routines = (await listRoutines(ctx.db)).map(routineLine);
+  const extracted = await extractActions(env, text, { now: new Date(), tz: ctx.tz, categories, state, expenseCategories, routines });
   console.log("[extract]", JSON.stringify(extracted));
   const { actions, blocked } = guardDeletes(text, extracted, state);
   const result = actions.length
@@ -211,8 +237,8 @@ export function guardDeletes(text: string, actions: Action[], state?: State): { 
   if (answeringDelete || DELETE_WORDS.test(normText(text))) return { actions, blocked: [] };
   const blocked: string[] = [];
   const kept = actions.filter((a) => {
-    if (a.type !== "delete" && a.type !== "delete_task" && a.type !== "delete_expense") return true;
-    const what = a.search ? `“${a.search}”` : { delete: "esse evento", delete_task: "essa tarefa", delete_expense: "esse gasto" }[a.type];
+    if (a.type !== "delete" && a.type !== "delete_task" && a.type !== "delete_expense" && a.type !== "delete_routine") return true;
+    const what = a.search ? `“${a.search}”` : { delete: "esse evento", delete_task: "essa tarefa", delete_expense: "esse gasto", delete_routine: "esse item da rotina" }[a.type];
     blocked.push(`❓ Não entendi se é pra apagar ${what}. Nada foi apagado. Se for, manda _cancela ${a.search ?? "…"}_.`);
     return false;
   });
@@ -450,9 +476,14 @@ async function run(ctx: AppCtx, action: Action, turn: Turn): Promise<string | nu
       if (a.category || a.search) return agenda;
       const today = localDate(new Date(), ctx.tz);
       const due = await tasksDue(ctx.db, a.from, to, a.from <= today && today <= to);
-      if (!due.length) return agenda;
-      turn.next.tasks = due.slice(0, 10).map((t) => toTaskRef(t, today));
-      return `${agenda}\n\n${taskSection(due, today)}`;
+      // One day asked: its routine too (with what's done, from today on).
+      const daily = a.from === to ? await routinesOn(ctx.db, a.from) : [];
+      const routine = daily.length
+        ? routineDay(daily, a.from <= today ? await doneOn(ctx.db, a.from) : new Set(), a.from === today ? "🔁 *Rotina de hoje*" : "🔁 *Rotina*")
+        : "";
+      const tasksText = due.length ? taskSection(due, today) : "";
+      if (due.length) turn.next.tasks = due.slice(0, 10).map((t) => toTaskRef(t, today));
+      return [agenda, tasksText, routine].filter(Boolean).join("\n\n");
     }
     case "create_category": {
       const c = await ctx.store.createCategory({ name: a.name, emoji: a.emoji });
@@ -605,6 +636,61 @@ async function run(ctx: AppCtx, action: Action, turn: Turn): Promise<string | nu
         turn.next.lastList = "tasks";
       }
       return formatTaskList(list, today, head, cats);
+    }
+    case "create_routine": {
+      const input = { title: a.title, days: routineDays(a.days), time: a.time ?? null, period: a.time ? null : (a.period ?? null) };
+      const dup = await findDuplicateRoutine(ctx.db, a.title);
+      if (dup) return `ℹ️ *Já está na rotina:* ${routineLine(dup)}\n_Pra mudar: muda ${dup.title.toLowerCase()} pra …_`;
+      const r = await createRoutine(ctx.db, routineId(ctx.sourceMessageId, a.title), input);
+      if (r.title !== input.title || r.time !== input.time) throw new Error(`write verification failed: routine ${r.id}`);
+      return `🔁 *Na rotina*\n${describeRoutine(r)}`;
+    }
+    case "update_routine": {
+      const r = await resolveRoutine(ctx, a.search);
+      if ("reply" in r) return r.reply;
+      const c = stripNulls(a.changes);
+      const patch: RoutinePatch = {};
+      if (c.title) patch.title = c.title;
+      if (c.days) patch.days = routineDays(c.days);
+      if (c.time) patch.time = c.time;
+      else if (c.period) patch.period = c.period;
+      if (!Object.keys(patch).length) return `❓ Mudar o quê em *${r.title}*? (dias, horário, manhã/tarde/noite, nome)`;
+      const row = await updateRoutine(ctx.db, r.id, patch);
+      if (!row) throw new UserError("Esse item não está mais na rotina.");
+      if ((patch.time && row.time !== patch.time) || (patch.title && row.title !== patch.title)) {
+        throw new Error(`write verification failed: routine ${r.id} not updated`);
+      }
+      return `✏️ *Rotina atualizada*\n${describeRoutine(row)}`;
+    }
+    case "delete_routine": {
+      const r = await resolveRoutine(ctx, a.search);
+      if ("reply" in r) return r.reply;
+      if (!(await deleteRoutine(ctx.db, r.id))) throw new UserError("Esse item não está mais na rotina.");
+      if (await getRoutine(ctx.db, r.id)) throw new Error(`write verification failed: routine ${r.id} still there`);
+      return `🗑️ *Tirado da rotina:* ${r.title}`;
+    }
+    case "done_routine": {
+      const r = await resolveRoutine(ctx, a.search);
+      if ("reply" in r) return r.reply;
+      const today = localDate(new Date(), ctx.tz);
+      const day = a.date && a.date <= today ? a.date : today;
+      if (a.undo) await unmarkDone(ctx.db, r.id, day);
+      else await markDone(ctx.db, r.id, day);
+      const done = await doneOn(ctx.db, day);
+      if (done.has(r.id) === !!a.undo) throw new Error(`write verification failed: routine ${r.id} on ${day}`);
+      const when = day === today ? "hoje" : day === addDays(today, -1) ? "ontem" : shortDatePt(day);
+      const head = a.undo ? `↩️ *Desmarcado:* ${r.title} (${when})` : `✅ *Feito ${when}:* ${r.title}`;
+      if (day !== today || a.undo) return head;
+      const left = (await routinesOn(ctx.db, today)).filter((x) => !done.has(x.id));
+      return `${head}\n${left.length ? `🔁 Falta hoje: ${left.map((x) => `${x.title} (${whenLabel(x)})`).join(", ")}` : "🔁 Rotina de hoje completa ✨"}`;
+    }
+    case "list_routine": {
+      if (!a.date) return formatRoutines(await listRoutines(ctx.db));
+      const today = localDate(new Date(), ctx.tz);
+      const list = await routinesOn(ctx.db, a.date);
+      const label = a.date === today ? "de hoje" : `de ${shortDatePt(a.date)}`;
+      if (!list.length) return `🔁 Nada na rotina ${label} ✨`;
+      return routineDay(list, a.date <= today ? await doneOn(ctx.db, a.date) : new Set(), `🔁 *Rotina ${label}*`);
     }
     case "add_shopping": {
       const { added, existing } = await addItems(ctx.db, a.items, ctx.sourceMessageId);
@@ -881,6 +967,34 @@ async function resolveExpense(
   return { reply: "❓ Não sei qual gasto. Manda com o nome (ex: _apaga o gasto do uber_) ou peça _gastos de hoje_." };
 }
 
+type RoutineDays = Extract<Action, { type: "create_routine" }>["days"];
+
+function routineDays(d: RoutineDays): number[] {
+  if (d === "daily") return EVERY_DAY;
+  if (d === "weekdays") return WEEKDAYS;
+  if (d === "weekends") return WEEKENDS;
+  return d;
+}
+
+/** "*Academia*\n🗓️ seg a sex · 07:00\n⏰ te aviso às 07:00" (from the stored row). */
+function describeRoutine(r: Routine): string {
+  const ping = r.time
+    ? `⏰ te aviso às ${r.time} (se ainda não tiver feito)`
+    : r.period === "afternoon"
+      ? "⏰ te lembro às 12:00, com o resto da tarde"
+      : r.period === "evening"
+        ? "⏰ te lembro às 18:00, com o resto da noite"
+        : "☀️ aparece no resumo da manhã";
+  return `*${r.title}*\n🗓️ ${daysLabel(r.days)} · ${whenLabel(r)}\n${ping}\n_Quando fizer: “fiz ${r.title.toLowerCase()}”_`;
+}
+
+async function resolveRoutine(ctx: AppCtx, search: string): Promise<Routine | { reply: string }> {
+  const matches = await searchRoutines(ctx.db, search);
+  if (matches.length === 1) return matches[0]!;
+  if (!matches.length) return { reply: `❓ Não achei “${search}” na sua rotina. Manda _minha rotina_ pra ver.` };
+  return { reply: `❓ “${search}” bate com ${matches.length} itens da rotina: ${matches.map((r) => r.title).join(", ")}. Manda o nome inteiro.` };
+}
+
 /**
  * Category slug for a task. Unknown/missing → the default category (on
  * create), or null when `fallback` is false (explicit move or filter).
@@ -1107,8 +1221,11 @@ async function crossKind(ctx: AppCtx, a: Action): Promise<Action | null> {
   const search = a.search;
   switch (a.type) {
     case "complete_task": {
+      if ((await searchTasks(ctx.db, search)).length) return null;
+      // "fiz a academia" read as a task, but it's in the routine.
+      if ((await searchRoutines(ctx.db, search)).length) return { type: "done_routine", search, date: null, undo: null };
       // "comprei leite" read as a task, but it's on the shopping list.
-      if ((await searchTasks(ctx.db, search)).length || !findItem(await openItems(ctx.db), search).length) return null;
+      if (!findItem(await openItems(ctx.db), search).length) return null;
       return { type: "bought", items: [search], all: false };
     }
     case "update_task":
